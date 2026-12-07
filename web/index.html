@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart Parking</title>
+<style>
+:root{--bg:#10141c;--card:#19202c;--line:#2b3547;--text:#e8edf5;--dim:#93a0b5;--acc:#2dd4bf;--warn:#f59e0b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,sans-serif}
+header{padding:18px 24px;border-bottom:1px solid var(--line)}h1{margin:0;font-size:22px}h1 span{color:var(--acc)}
+main{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:16px;padding:16px}
+@media(max-width:900px){main{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;overflow-x:auto}
+canvas{width:100%;display:block;margin-bottom:10px;cursor:pointer}
+button,select{background:#222c3c;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+button.go{background:var(--acc);border-color:var(--acc);color:#062a26;font-weight:600}button.on{border-color:var(--acc);color:var(--acc)}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center}
+table{width:100%;border-collapse:collapse}th,td{padding:7px 6px;border-bottom:1px solid var(--line);text-align:left}th{color:var(--dim);font-weight:500}
+tr.pick{cursor:pointer}tr.sel{background:#12333a}.dim{color:var(--dim)}
+body{background:radial-gradient(1200px 600px at 15% -10%,#16323a 0,transparent 60%),radial-gradient(900px 500px at 100% 0,#241c45 0,transparent 60%),var(--bg);min-height:100vh}
+header{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+h1{font-size:30px;letter-spacing:-.5px}h1 span{background:linear-gradient(90deg,#2dd4bf,#a78bfa);-webkit-background-clip:text;background-clip:text;color:transparent}
+.stats{display:flex;gap:10px;flex-wrap:wrap}.stat{background:rgba(255,255,255,.05);border:1px solid var(--line);border-radius:12px;padding:8px 16px;min-width:105px}
+.stat b{display:block;font-size:24px;line-height:1.2;color:var(--acc);font-variant-numeric:tabular-nums}.stat small{color:var(--dim)}
+main{grid-template-columns:minmax(0,1.5fr) minmax(0,1fr)}
+.card{background:rgba(25,32,44,.82);border-radius:18px;box-shadow:0 20px 50px rgba(0,0,0,.35)}
+canvas{border-radius:14px;border:1px solid #3a465c;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+button,select{transition:.15s}button:hover{transform:translateY(-1px);border-color:var(--acc)}
+button.on{background:linear-gradient(90deg,#134e4a,#312e81);color:#fff}
+tr.pick:hover{background:rgba(45,212,191,.08)}
+.hint{direction:rtl;text-align:right;background:rgba(45,212,191,.09);border-right:3px solid var(--acc);border-radius:8px;padding:10px 12px;margin-bottom:12px;color:var(--text)}
+.bar{height:6px;border-radius:4px;background:linear-gradient(90deg,#2dd4bf,#a78bfa);margin-top:3px}
+</style></head><body>
+<header><div><h1>Smart <span>Parking</span></h1><div class="dim">CS313 Artificial Intelligence · search, agents, games and evolution in one garage</div></div><div class="stats" id="stats"></div></header>
+<main>
+<section class="card">
+  <div class="row">
+    <label>Driver <select id="driver"><option>regular</option><option>accessible</option><option>electric</option></select></label>
+    <label>Click edits <select id="tool"><option value="car">spot: free / taken</option><option value="M">lane: congestion</option><option value="#">lane: closed</option></select></label>
+    <button id="reset">New cars</button>
+  </div>
+  <div id="floors"></div>
+  <div class="dim">P regular · H accessible · E charging · orange = congestion (cost 3) · R ramp (cost 5) · X entrance · L lift · a parked car = taken</div>
+</section>
+<section class="card">
+  <div class="row" id="tabs"></div>
+  <div id="hint" class="hint">اختار تاب من فوق وابدأ العرض.</div>
+  <div id="out" class="dim">Choose a tab.</div>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id), S=40;
+let layout, entrance, occ=new Set(), overlay={}, timer, car=null, replan=null;
+const key=s=>s.join(",");
+async function api(path,body={}){
+  const r=await fetch("/api/"+path,{method:"POST",body:JSON.stringify(body)});
+  const j=await r.json(); if(!r.ok) throw Error(j.error); return j;
+}
+const world=()=>({layout:layout.map(f=>f.map(r=>r)),occupied:[...occ].map(k=>k.split(",").map(Number)),driver:$("driver").value});
+function stop(){clearInterval(timer);overlay={};car=replan=null;}
+const PAINT=["#d64550","#3b82f6","#e5e7eb","#8b5cf6","#f97316","#64748b","#10b981"];
+// a car seen from above; angle 0 = facing right
+function drawCar(x,cx,cy,color,angle){
+  x.save();x.translate(cx,cy);x.rotate(angle);
+  const box=(a,b,w,h,r,c)=>{x.fillStyle=c;x.beginPath();x.roundRect(a,b,w,h,r);x.fill()};
+  box(-15,-10,30,20,7,"rgba(0,0,0,.35)");
+  for(const a of[-12,5])for(const b of[-12,8])box(a,b,8,4,2,"#05070b");      // wheels
+  box(-17,-10,34,20,7,color);                                                 // body
+  box(3,-8,7,16,3,"#14202e");box(-11,-7,5,14,2,"#14202e");                    // windows
+  box(-6,-8,9,16,2,"rgba(255,255,255,.22)");                                  // roof
+  box(15,-8,3,4,1,"#fef9c3");box(15,4,3,4,1,"#fef9c3");                       // headlights
+  box(-18,-8,2,4,1,"#ef4444");box(-18,4,2,4,1,"#ef4444");                     // tail lights
+  x.restore();
+}
+const heading={},shown={};
+function glide(i,f,tx,ty){const p=shown[i];if(!p||p.f!=f||Math.hypot(tx-p.x,ty-p.y)>S*2.5)return shown[i]={f,x:tx,y:ty};p.x+=(tx-p.x)*.2;p.y+=(ty-p.y)*.2;return p}
+function angleOf(id,s){
+  const h=heading[id]||(heading[id]={s,a:0});
+  const dr=s[1]-h.s[1],dc=s[2]-h.s[2];
+  if(s[0]==h.s[0]&&Math.abs(dr)+Math.abs(dc)==1)h.a=Math.atan2(dr,dc);
+  h.s=s;return h.a;
+}
+function draw(){
+  const angles=(overlay.cars||[]).map(([s,,id],i)=>angleOf(id??i,s));
+  layout.forEach((floor,f)=>{
+    const c=$("f"+f),x=c.getContext("2d");x.clearRect(0,0,c.width,c.height);
+    floor.forEach((row,r)=>[...row].forEach((ch,k)=>{
+      const id=key([f,r,k]),px=k*S,py=r*S;
+      x.fillStyle={"#":"#0b0f16",M:"#7a4b17",P:"#222b3a",H:"#1d3b72",E:"#13503b",R:"#5b3f99",X:"#0f766e",L:"#0f766e"}[ch]||"#363f4f";
+      x.fillRect(px,py,S,S);
+      x.fillStyle="rgba(255,255,255,.035)";for(let i=0;i<6;i++)x.fillRect(px+(i*17+k*11+r*5)%S,py+(i*29+r*13+k*3)%S,2,2);
+      if(ch=="#"){x.strokeStyle="#1f2937";x.lineWidth=4;x.beginPath();x.moveTo(px,py+S);x.lineTo(px+S,py);x.stroke()}
+      if(ch=="."&&(r==0||r==3||r==6)&&![0,4,8,12].includes(k)){x.fillStyle="rgba(250,204,21,.55)";x.fillRect(px+10,py+S/2-1,20,2)}
+      if(ch=="."&&[4,8,12].includes(k)&&r%3){x.fillStyle="rgba(250,204,21,.55)";x.fillRect(px+S/2-1,py+10,2,20)}
+      if(ch=="M"){x.fillStyle="#fbbf24";x.font="bold 15px system-ui";x.textAlign="center";x.fillText("⚠",px+S/2,py+S/2+5)}
+      if(overlay.seen?.has(id)){x.fillStyle="rgba(56,139,253,.45)";x.fillRect(px+1,py+1,S-2,S-2)}
+      
+      if("PHE".includes(ch)){x.strokeStyle="rgba(255,255,255,.55)";x.lineWidth=1.5;x.strokeRect(px+4,py+2,S-8,S-4)}
+      if(occ.has(id)){const n=f*7+r*3+k;drawCar(x,px+S/2,py+S/2,PAINT[n%PAINT.length],r%3==1?-Math.PI/2:Math.PI/2)}
+      else if("PHERXL".includes(ch)){x.fillStyle="#fff";x.font="bold 13px system-ui";x.textAlign="center";x.fillText(ch,px+S/2,py+S/2+5)}
+      if(overlay.mark?.has(id)){x.strokeStyle="#facc15";x.lineWidth=3;x.strokeRect(px+3,py+3,S-6,S-6)}
+    }));
+    x.strokeStyle="#2dd4bf";x.lineWidth=4;x.lineCap=x.lineJoin="round";x.shadowColor="#2dd4bf";x.shadowBlur=12;x.setLineDash([9,7]);x.lineDashOffset=-Date.now()/40;x.beginPath();let prev;
+    (overlay.path||[]).forEach(s=>{if(s[0]==f){const a=s[2]*S+S/2,b=s[1]*S+S/2;prev&&prev[0]==f?x.lineTo(a,b):x.moveTo(a,b)}prev=s});
+    x.stroke();x.shadowBlur=0;x.setLineDash([]);
+    (overlay.cars||[]).forEach(([s,col,id],i)=>{if(s[0]==f){const a=s[2]*S+S/2,b=s[1]*S+S/2;
+      const p=glide(id??i,f,a,b),g=angles[i];
+      x.save();x.translate(p.x,p.y);x.rotate(g);const light=x.createLinearGradient(16,0,62,0);light.addColorStop(0,"rgba(254,249,195,.45)");light.addColorStop(1,"rgba(254,249,195,0)");
+      x.fillStyle=light;x.beginPath();x.moveTo(16,-6);x.lineTo(62,-18);x.lineTo(62,18);x.lineTo(16,6);x.fill();x.restore();
+      x.strokeStyle=col;x.lineWidth=2;x.globalAlpha=.5+.4*Math.sin(Date.now()/180);x.beginPath();x.arc(p.x,p.y,20,0,7);x.stroke();x.globalAlpha=1;drawCar(x,p.x,p.y,col,g)}});
+  });
+}
+function stats(){
+  if(!layout)return;let total=0,free=0,h=0,e=0;
+  layout.forEach((fl,f)=>fl.forEach((row,r)=>[...row].forEach((ch,k)=>{if("PHE".includes(ch)){total++;if(!occ.has(key([f,r,k]))){free++;if(ch=="H")h++;if(ch=="E")e++}}})));
+  const html=[[free,"free spots"],[Math.round(100*(total-free)/total)+"%","occupied"],[h,"accessible free"],[e,"charging free"]].map(([v,l])=>`<div class="stat"><b>${v}</b><small>${l}</small></div>`).join("");
+  if($("stats").innerHTML!=html)$("stats").innerHTML=html;
+}
+(function loop(){if(layout&&$("f0")){draw();stats()}requestAnimationFrame(loop)})();
+function build(){
+  $("floors").innerHTML=layout.map((f,i)=>`<div class="dim">Floor ${i}</div><canvas id="f${i}" width="${f[0].length*S}" height="${f.length*S}"></canvas>`).join("");
+  layout.forEach((floor,f)=>$("f"+f).onclick=e=>{
+    const b=e.target.getBoundingClientRect(),k=Math.floor((e.clientX-b.left)/b.width*floor[0].length),r=Math.floor((e.clientY-b.top)/b.height*floor.length);
+    const ch=floor[r][k],tool=$("tool").value,id=key([f,r,k]);
+    if(tool=="car"){if(!"PHE".includes(ch))return;occ.has(id)?occ.delete(id):occ.add(id)}
+    else{if(![".",tool].includes(ch))return;floor[r]=floor[r].slice(0,k)+(ch==tool?".":tool)+floor[r].slice(k+1)}
+    if(replan&&car){const again=replan,from=car;stop();draw();again(from)}
+    else{stop();draw();$("out").textContent="The world changed. Run again: the agent re-plans.";}
+  });
+  draw();
+}
+async function reset(){stop();const d=await api("init");layout=d.layout;entrance=d.entrance;occ=new Set(d.occupied.map(key));build();}
+function animate(n,step,ms){stop();let i=0;timer=setInterval(()=>{step(i);draw();if(++i>=n)clearInterval(timer)},ms)}
+function table(head,rows){return `<table><tr>${head.map(h=>`<th>${h}</th>`).join("")}</tr>${rows.join("")}</table>`}
+const tr=(cells,i)=>`<tr class="pick" data-i="${i??""}">${cells.map(c=>`<td>${c??"-"}</td>`).join("")}</tr>`;
+function selectable(fn){const rs=[...$("out").querySelectorAll("tr.pick")];rs.forEach(r=>r.onclick=()=>{rs.forEach(q=>q.classList.remove("sel"));r.classList.add("sel");fn(+r.dataset.i)})}
+const tabs={
+ "Search (S3-S5)":async()=>{
+  const d=await api("search",world()),names=Object.keys(d.results);
+  $("out").innerHTML="<p>Click an algorithm to watch it. Blue = states taken out.</p><p id=\"status\" class=\"hint\">دوس على اسم أي خوارزمية في الجدول.</p>"+table(["Algorithm","Cost","Steps","Taken out","Max frontier"],
+   names.map((n,i)=>{const r=d.results[n];return tr([n,r.cost,r.path&&r.path.length-1,r.taken,r.memory],i)}))
+   +`<p>Abstraction (UCS on decision points only): cost <b>${d.abstract.cost??"-"}</b>, taken out <b>${d.abstract.taken}</b>.</p>
+   <div class="hint"><b>إزاي تقرا الجدول:</b><br>• <b>Cost</b>: تكلفة الطريق (الأقل أحسن).<br>• <b>Steps</b>: عدد الحركات.<br>• <b>Taken out</b>: عدد الأماكن اللي الخوارزمية فحصتها قبل ما تلاقي الركنة (الأقل أسرع).<br>• <b>Max frontier</b>: أكبر عدد أماكن كانت مستنية دورها (ده الذاكرة).<br>• <b>Abstraction</b>: نفس المسألة بنقط القرار بس، فبتفحص أقل.</div>`;
+  selectable(i=>{const r=d.results[names[i]],seen=new Set(),speed=Math.max(1,Math.ceil(r.explored.length/150)),
+   look=Math.ceil(r.explored.length/speed),pathLen=r.path?r.path.length:0;
+   animate(look+pathLen*4+1,t=>{
+    if(t<look){r.explored.slice(t*speed,(t+1)*speed).forEach(s=>seen.add(key(s)));
+      overlay={seen,cars:[[entrance,"#facc15","car"]]};
+      $("status").innerHTML=`🔍 <b>${names[i]}</b> بيفحص الجراج: ${Math.min((t+1)*speed,r.explored.length)} من ${r.explored.length} state (الأزرق). العربية مستنية عند المدخل.`}
+    else{const k=Math.min(Math.floor((t-look)/4),pathLen-1);
+      overlay={seen,path:r.path,cars:[[r.path[k],"#facc15","car"]]};
+      $("status").innerHTML=`🚗 العربية بتمشي الطريق اللي لقاه <b>${names[i]}</b>. تكلفته ${r.cost}.`}},60)});
+ },
+ "Best spot":async function best(from){
+  const d=await api("best",{...world(),start:from});if(!d.options.length){$("out").textContent="No suitable spot is reachable.";return}
+  $("out").innerHTML=(from?"<p><b>Re-planned from the current position.</b></p>":"")+"<p>utility = -(drive + 2 × walk). The first row is the choice; click to compare. Change the garage while the car drives and it re-plans.</p>"+table(["Spot (floor,row,col)","Drive","Walk","Utility"],d.options.map((o,i)=>tr([key(o.spot),o.drive,o.walk,o.utility],i)));
+  const show=i=>{const p=d.options[i].path;animate(p.length,t=>{overlay={path:p,cars:[[p[t],"#facc15"]]};car=t<p.length-1?p[t]:null},350);replan=best};selectable(show);show(0);
+ },
+ "Agents (S2)":async()=>{
+  $("out").textContent="Running 500 identical worlds for each agent...";
+  const d=await api("agents",world());
+  $("out").innerHTML="<p>Performance = drive + 2 × walk (200 if it never parks). Lower is better. These runs use random 85% full garages.</p>"+table(["Agent","Parked %","Drive","Walk","Score"],d.rows.map(r=>tr([r.agent,r.parked,r.drive,r.walk,`${r.score}<div class="bar" style="width:${100*r.score/Math.max(...d.rows.map(q=>q.score))}%"></div>`])));
+ },
+ "Duel (S6)":async()=>{
+  $("out").textContent="Thinking...";const d=await api("duel",world());
+  $("out").innerHTML=`<p><b style="color:#facc15">Yellow = us (MAX)</b>, <b style="color:#f472b6">pink = rival (MIN)</b>. Yellow frames are the contested spots.</p><p>Winner: <b>${d.winner??"nobody within the turn limit"}</b></p><p>Leaves looked at: alpha-beta <b>${d.alphabeta_leaves}</b>, plain minimax <b>${d.minimax_leaves}</b>.</p>`;
+  const mark=new Set(d.contested.map(key));animate(d.history.length,t=>{const s=d.history[t];overlay={mark,cars:[[s[0],"#facc15"],[s[1],"#f472b6"]]}},350);
+ },
+ "Genetic (S7)":async()=>{
+  $("out").textContent="Evolving...";const d=await api("genetic",world()),h=d.history,max=Math.max(...h),min=Math.min(...h);
+  const pts=h.map((v,i)=>`${i/(h.length-1)*300},${95-(v-min)/(max-min||1)*90}`).join(" ");
+  $("out").innerHTML=`<p>12 arriving cars assigned together. Total cost (lower is better):</p><p>First come, first served: <b>${d.baseline_cost}</b><br>Genetic algorithm: <b>${d.cost}</b></p><svg viewBox="0 0 300 100" style="width:100%"><polyline fill="none" stroke="#2dd4bf" stroke-width="2" points="${pts}"/></svg><div class="dim">best cost per generation</div>`+table(["Car","Driver","Spot"],d.best.map((s,i)=>tr([i+1,d.drivers[i],key(s)])));
+  $("out").insertAdjacentHTML("beforeend","<p>If the garage was too full, some parked cars left to make room for the group.</p>");
+  stop();occ=new Set(d.occupied.map(key));overlay={mark:new Set(d.best.map(key))};draw();
+ }};
+function mini(c,seen,path,car){
+  const x=c.getContext("2d"),T=14;x.clearRect(0,0,c.width,c.height);
+  layout.forEach((fl,f)=>fl.forEach((row,r)=>[...row].forEach((ch,k)=>{const id=key([f,r,k]),y=(f*(fl.length+1)+r)*T;
+    x.fillStyle=seen.has(id)?"#3b82f6":ch=="#"?"#05070b":ch=="M"?"#7a4b17":occ.has(id)?"#7f3b47":"PHE".includes(ch)?"#222b3a":"#465065";x.fillRect(k*T,y,T-1,T-1)})));
+  if(car){x.font="13px system-ui";x.textAlign="center";x.fillText("🚗",car[2]*T+T/2,(car[0]*(layout[0].length+1)+car[1])*T+T-1)}
+  (path||[]).forEach(s=>{x.fillStyle="#facc15";x.fillRect(s[2]*T+4,(s[0]*(layout[0].length+1)+s[1])*T+4,6,6)});
+}
+tabs["Race"]=async()=>{
+  const d=await api("search",{...world(),far:true}),names=["BFS","UCS","A*"],h=layout[0].length;
+  $("out").innerHTML=`<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">${names.map((n,i)=>`<div><b>${n}</b><canvas id="m${i}" width="${layout[0][0].length*14}" height="${layout.length*(h+1)*14}"></canvas><div id="n${i}"></div></div>`).join("")}</div>`;
+  const R=names.map(n=>d.results[n]),seen=names.map(()=>new Set()),len=Math.max(...R.map(r=>r.explored.length));
+  animate(len+45,t=>R.forEach((r,i)=>{if(r.explored[t])seen[i].add(key(r.explored[t]));const done=t+1>=r.explored.length;
+    mini($("m"+i),seen[i],done?r.path:null,r.path?r.path[done?Math.min(t+1-r.explored.length,r.path.length-1):0]:null);$("n"+i).textContent=`${Math.min(t+1,r.explored.length)} taken out`+(done?` · cost ${r.cost??"-"} ✔`:"")}),Math.max(25,Math.min(220,7000/len)));
+};
+tabs["Live traffic"]=async()=>{
+  $("out").textContent="Preparing the traffic...";const d=await api("traffic",world());
+  $("out").innerHTML=`<div class="stats" id="live"></div><p>Occupancy over time</p><svg viewBox="0 0 300 100" style="width:100%"><polyline id="line" fill="none" stroke="#2dd4bf" stroke-width="2"/></svg>`;
+  const pts=[];animate(d.frames.length,t=>{const q=d.frames[t];occ=new Set(q.occupied.map(key));
+    overlay={cars:q.cars.map(([id,s])=>[s,PAINT[id%PAINT.length],"t"+id])};pts.push(`${t/(d.frames.length-1)*300},${100-q.rate}`);$("line").setAttribute("points",pts.join(" "));
+    $("live").innerHTML=[[q.rate+"%","occupied"],[q.parked,"parked"],[q.left,"left"],[q.replans,"re-plans"],[q.parked?(q.drive/q.parked).toFixed(1):"-","avg drive cost"]].map(([v,l])=>`<div class="stat"><b>${v}</b><small>${l}</small></div>`).join("")},300);
+};
+tabs["Slides lab"]=async()=>{
+  const d=await api("lab",world()),t=d.traces,a=d.alphabeta,g=d.genetic,hx=d.heuristics;
+  const box=n=>{const r=t[n];return `<h4>${n}: ${r.path.join(" → ")} = ${r.cost} km</h4>`+table(["Take out","Frontier after"],r.rows.map(x=>tr([x.take,x.frontier])))};
+  $("out").innerHTML=`<h3>S5 · frontier tables (the road map of the slides)</h3>${["UCS","Greedy","A*","A* (h(D) = 9)"].map(box).join("")}
+   <p class="dim">With h(D) = 9 the guess is too big (not admissible), so A* misses the 5 km path and returns 9 km.</p>
+   <h3>Heuristic experiment on our garage (far spot ${key(hx.spot)})</h3>${table(["Method","Cost","Taken out","Optimal?"],hx.rows.map(r=>tr([r.name,r.cost,r.taken,r.optimal?"yes":"no"])))}
+   <h3>S6 · alpha-beta on the slide tree</h3><p>Value <b>${a.value}</b>, leaves looked at <b>${a.leaves} of ${a.total}</b>, cuts at <b>${a.cuts.join(", ")}</b>.</p>${table(["Step"],a.events.map(e=>tr([e])))}
+   <h3>S7 · worked example f(x) = 20x − x²</h3><p>Parents (roulette): ${g.parents.join(", ")}</p>${table(["Child","x","f(x)"],g.children.map(c=>tr(c)))}
+   <p>Average fitness ${g.avg_before} → <b>${g.avg_after}</b>. Best ${g.best_before} → <b>${g.best_after}</b>.</p>`;
+};
+const HINTS={"Slides lab":"نفس جداول وأرقام السلايدات بتتحسب بالكود: دليل إن التطبيق مطابق للمادة.","Race":"سباق لأبعد ركنة فاضية: قارن التكلفة وعدد الـ taken out.",
+"Live traffic":"بيئة multi-agent و dynamic: عربيات داخلة وخارجة، واللي ركنته تتاخد يعيد التخطيط.","Search (S3-S5)":"دوس على اسم الخوارزمية: الأزرق هو اللي اتفحص، وبعدها العربية تمشي الطريق.",
+"Best spot":"العربية رايحة لأحسن ركنة. غير حاجة في الخريطة وهي ماشية وشوف إعادة التخطيط.",
+"Agents (S2)":"الخمس agents على نفس المواقف. الـ score الأقل أحسن.",
+"Duel (S6)":"الصفرا MAX والبمبي MIN بيتنافسوا على الركن المحددة بالأصفر.",
+"Genetic (S7)":"توزيع 12 عربية مرة واحدة. المنحنى هو أحسن تكلفة في كل جيل."};
+Object.entries(tabs).forEach(([n,f])=>{const b=document.createElement("button");b.textContent=n;b.onclick=async()=>{$("hint").textContent=HINTS[n];[...$("tabs").children].forEach(q=>q.classList.remove("on"));b.classList.add("on");stop();draw();try{await f()}catch(e){$("out").textContent="Error: "+e.message}};$("tabs").appendChild(b)});
+let demo=0;
+const auto=document.createElement("button");auto.textContent="▶ Auto demo";auto.className="go";$("tabs").appendChild(auto);
+const press=n=>[...$("tabs").children].find(b=>b.textContent==n).click();
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+auto.onclick=async()=>{
+  if(demo){demo=0;auto.textContent="▶ Auto demo";return}
+  const me=demo=Date.now();auto.textContent="■ Stop demo";
+  for(const [n,ms,row] of [["Search (S3-S5)",9000,5],["Race",10000],["Best spot",9000],["Agents (S2)",11000],["Duel (S6)",9000],["Genetic (S7)",9000],["Live traffic",30000]]){
+    if(demo!=me)return;press(n);await wait(1200);
+    if(row!=null)$("out").querySelectorAll("tr.pick")[row]?.click();
+    await wait(ms);
+  }
+  demo=0;auto.textContent="▶ Auto demo";
+};
+$("reset").onclick=reset;$("driver").onchange=()=>{stop();draw()};reset();
+</script></body></html>
